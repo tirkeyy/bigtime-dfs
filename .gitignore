@@ -13,3 +13,5 @@ apps/api/.venv
 # Docker / misc
 *.DS_Store
 .env
+
+*.zip
