@@ -1,0 +1,162 @@
+[
+  {
+    "id": "P01",
+    "name": "Stephen Curry",
+    "team": "GSW",
+    "salary": 9900,
+    "projection": 50.2,
+    "ownership": 0.28
+  },
+  {
+    "id": "P02",
+    "name": "Klay Thompson",
+    "team": "GSW",
+    "salary": 6900,
+    "projection": 33.5,
+    "ownership": 0.16
+  },
+  {
+    "id": "P03",
+    "name": "Draymond Green",
+    "team": "GSW",
+    "salary": 6800,
+    "projection": 34.2,
+    "ownership": 0.14
+  },
+  {
+    "id": "P04",
+    "name": "Andrew Wiggins",
+    "team": "GSW",
+    "salary": 6200,
+    "projection": 29.1,
+    "ownership": 0.12
+  },
+  {
+    "id": "P05",
+    "name": "Chris Paul",
+    "team": "GSW",
+    "salary": 6400,
+    "projection": 31.6,
+    "ownership": 0.11
+  },
+  {
+    "id": "P06",
+    "name": "LeBron James",
+    "team": "LAL",
+    "salary": 10200,
+    "projection": 52.8,
+    "ownership": 0.3
+  },
+  {
+    "id": "P07",
+    "name": "Anthony Davis",
+    "team": "LAL",
+    "salary": 10000,
+    "projection": 51.7,
+    "ownership": 0.27
+  },
+  {
+    "id": "P08",
+    "name": "D'Angelo Russell",
+    "team": "LAL",
+    "salary": 7000,
+    "projection": 34.8,
+    "ownership": 0.15
+  },
+  {
+    "id": "P09",
+    "name": "Austin Reaves",
+    "team": "LAL",
+    "salary": 6500,
+    "projection": 31.0,
+    "ownership": 0.13
+  },
+  {
+    "id": "P10",
+    "name": "Rui Hachimura",
+    "team": "LAL",
+    "salary": 5600,
+    "projection": 26.5,
+    "ownership": 0.1
+  },
+  {
+    "id": "P11",
+    "name": "Jayson Tatum",
+    "team": "BOS",
+    "salary": 9900,
+    "projection": 50.5,
+    "ownership": 0.26
+  },
+  {
+    "id": "P12",
+    "name": "Jaylen Brown",
+    "team": "BOS",
+    "salary": 8500,
+    "projection": 42.3,
+    "ownership": 0.22
+  },
+  {
+    "id": "P13",
+    "name": "Jrue Holiday",
+    "team": "BOS",
+    "salary": 7400,
+    "projection": 36.9,
+    "ownership": 0.18
+  },
+  {
+    "id": "P14",
+    "name": "Kristaps Porzingis",
+    "team": "BOS",
+    "salary": 8200,
+    "projection": 40.4,
+    "ownership": 0.2
+  },
+  {
+    "id": "P15",
+    "name": "Derrick White",
+    "team": "BOS",
+    "salary": 7000,
+    "projection": 35.1,
+    "ownership": 0.17
+  },
+  {
+    "id": "P16",
+    "name": "Nikola Jokic",
+    "team": "DEN",
+    "salary": 11200,
+    "projection": 57.9,
+    "ownership": 0.36
+  },
+  {
+    "id": "P17",
+    "name": "Jamal Murray",
+    "team": "DEN",
+    "salary": 8200,
+    "projection": 40.6,
+    "ownership": 0.21
+  },
+  {
+    "id": "P18",
+    "name": "Michael Porter Jr.",
+    "team": "DEN",
+    "salary": 7100,
+    "projection": 34.9,
+    "ownership": 0.16
+  },
+  {
+    "id": "P19",
+    "name": "Aaron Gordon",
+    "team": "DEN",
+    "salary": 6800,
+    "projection": 33.2,
+    "ownership": 0.14
+  },
+  {
+    "id": "P20",
+    "name": "Kentavious Caldwell-Pope",
+    "team": "DEN",
+    "salary": 5400,
+    "projection": 24.4,
+    "ownership": 0.09
+  }
+]

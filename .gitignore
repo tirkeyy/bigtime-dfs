@@ -1,0 +1,15 @@
+﻿# .gitignore
+# Node
+apps/ui/node_modules
+apps/ui/.next
+apps/ui/.turbo
+npm-debug.log*
+
+# Python
+__pycache__/
+*.pyc
+apps/api/.venv
+
+# Docker / misc
+*.DS_Store
+.env
