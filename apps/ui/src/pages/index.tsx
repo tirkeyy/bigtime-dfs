@@ -13,6 +13,7 @@ type SlateStatus = {
   pool_size: number;
   slate_id: string | null;
   updated_at: string | null;
+  file?: string | null;
 };
 
 type PortfolioLineup = {
@@ -138,10 +139,17 @@ export default function Home() {
           <div style={{ fontWeight: 600 }}>Slate source:</div>
           <div>
             {slateActive ? (
-              <span style={{ padding: "2px 8px", background: "#e6ffed", border: "1px solid #b7eb8f", borderRadius: 6 }}>Uploaded CSV · {slate?.pool_size ?? 0} players</span>
-            ) : (
-              <span style={{ padding: "2px 8px", background: "#fffbe6", border: "1px solid #ffe58f", borderRadius: 6 }}>No slate loaded</span>
-            )}
+  <span style={{ padding: "2px 8px", background: "#e6ffed", border: "1px solid #b7eb8f", borderRadius: 6 }}>
+    Uploaded CSV · {slate?.pool_size ?? 0} players
+    {slate?.file ? ` · ${slate.file}` : "" }
+    {slate?.updated_at ? ` · ${new Date(slate.updated_at).toLocaleString()}` : ""}
+  </span>
+) : (
+  <span style={{ padding: "2px 8px", background: "#fffbe6", border: "1px solid #ffe58f", borderRadius: 6 }}>
+    No slate loaded
+  </span>
+)}
+
           </div>
         </div>
         <label style={{ display: "inline-block" }}>

@@ -1,16 +1,16 @@
-
 from fastapi import FastAPI, Response, UploadFile, File, HTTPException
 from pydantic import BaseModel, Field, ConfigDict
 from typing import List, Dict, Any
-from .engine.nba_sim import build_portfolio, set_active_slate, get_active_slate_info
-import csv, io
+from .engine.nba_sim import build_portfolio, set_active_slate, get_active_slate_info, clear_active_slate
+import csv, io, os, json
 from datetime import datetime, timezone
-
-API_VERSION = "0.1.4"
-
-app = FastAPI(title="BigTime DFS API", version=API_VERSION)
 from fastapi.middleware.cors import CORSMiddleware
 
+API_VERSION = "0.1.5"
+
+app = FastAPI(title="BigTime DFS API", version=API_VERSION)
+
+# CORS for direct UI-to-API upload
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["http://localhost:3000"],
@@ -19,6 +19,8 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+DATA_DIR = "/app/data"
+SLATE_PATH = os.path.join(DATA_DIR, "slate.json")
 
 class BuildRequest(BaseModel):
     correlation: float = Field(ge=0, le=1)
@@ -44,7 +46,7 @@ REQUIRED_COLS = {"Name", "ID", "TeamAbbrev", "Salary"}
 def _parse_dk_csv(file_bytes: bytes) -> List[Dict[str, Any]]:
     text = file_bytes.decode("utf-8", errors="ignore")
     reader = csv.DictReader(io.StringIO(text))
-    header = set([h.strip() for h in reader.fieldnames or []])
+    header = set([h.strip() for h in (reader.fieldnames or [])])
     missing = REQUIRED_COLS - header
     if missing:
         raise HTTPException(status_code=422, detail=f"Missing required columns: {', '.join(sorted(missing))}")
@@ -53,10 +55,11 @@ def _parse_dk_csv(file_bytes: bytes) -> List[Dict[str, Any]]:
         try:
             pid = (row.get("ID") or "").strip()
             name = (row.get("Name") or "").strip()
-            team = (row.get("TeamAbbrev") or "").strip()
+            team = (row.get("TeamAbbrev") or "").strip().upper()
             salary = int((row.get("Salary") or "0").strip() or "0")
-            pos = (row.get("Position") or row.get("Positions") or "").strip()
+            pos = (row.get("Position") or row.get("Positions") or "").strip().upper()
             game = (row.get("GameInfo") or row.get("Game") or "").strip()
+            # Optional columns for nicer modeling if present
             proj = float((row.get("Projection") or row.get("Proj") or "0").strip() or "0")
             own  = float((row.get("Ownership") or row.get("Own") or "0").strip() or "0")
             if own > 1.0:
@@ -83,6 +86,41 @@ def _ensure_active_slate() -> Dict[str, Any]:
         raise HTTPException(status_code=422, detail={"error":"NO_ACTIVE_SLATE","message":"Upload a DK players CSV before building."})
     return info
 
+def _save_slate(pool: List[Dict[str, Any]], slate_id: str, updated_at: str, filename: str | None):
+    os.makedirs(DATA_DIR, exist_ok=True)
+    with open(SLATE_PATH, "w", encoding="utf-8") as f:
+        json.dump({
+            "pool": pool,
+            "slate_id": slate_id,
+            "updated_at": updated_at,
+            "source": "uploaded_csv",
+            "file": filename,
+        }, f)
+
+def _load_slate_if_exists():
+    if not os.path.exists(SLATE_PATH):
+        return
+    try:
+        with open(SLATE_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        pool = data.get("pool") or []
+        slate_id = data.get("slate_id") or "dk_loaded"
+        updated_at = data.get("updated_at") or datetime.now(timezone.utc).isoformat()
+        source = data.get("source") or "uploaded_csv"
+        file = data.get("file")
+        if pool:
+            set_active_slate(pool=pool, slate_id=slate_id, updated_at=updated_at, source=source, file=file)
+    except Exception:
+        # if corrupted, clear it
+        try:
+            os.remove(SLATE_PATH)
+        except Exception:
+            pass
+
+@app.on_event("startup")
+def _startup_load():
+    _load_slate_if_exists()
+
 @app.get("/health")
 def health() -> Dict[str, str]:
     return {"status": "ok"}
@@ -101,8 +139,10 @@ async def ingest_dk_salaries(file: UploadFile = File(...)):
     pool = _parse_dk_csv(data)
     now = datetime.now(timezone.utc).isoformat()
     slate_id = f"dk_{now}"
-    set_active_slate(pool=pool, slate_id=slate_id, updated_at=now, source="uploaded_csv")
-    return {"ok": True, "pool_size": len(pool), "slate_id": slate_id}
+    filename = file.filename
+    set_active_slate(pool=pool, slate_id=slate_id, updated_at=now, source="uploaded_csv", file=filename)
+    _save_slate(pool, slate_id, now, filename)
+    return {"ok": True, "pool_size": len(pool), "slate_id": slate_id, "file": filename}
 
 @app.post("/build", response_model=BuildResponse)
 def build(req: BuildRequest) -> BuildResponse:
@@ -119,7 +159,7 @@ def build(req: BuildRequest) -> BuildResponse:
 
 @app.post("/export")
 def export_csv(req: BuildRequest):
-    info = _ensure_active_slate()
+    _ensure_active_slate()
     raw = build_portfolio(
         correlation=req.correlation,
         sim_diversity=req.sim_diversity,
