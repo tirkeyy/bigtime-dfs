@@ -4,6 +4,8 @@ apps/ui/node_modules
 apps/ui/.next
 apps/ui/.turbo
 npm-debug.log*
+data/slate.json
+
 
 # Python
 __pycache__/
