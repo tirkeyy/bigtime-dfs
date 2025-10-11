@@ -1,21 +1,6 @@
+import React, { useEffect, useState, useRef } from "react";
 
-import { useEffect, useState } from "react";
-
-type BuildParams = {
-  correlation: number;
-  sim_diversity: number;
-  ownership_fade: number;
-};
-
-type SlateStatus = {
-  active: boolean;
-  source: string | null;
-  pool_size: number;
-  slate_id: string | null;
-  updated_at: string | null;
-};
-
-type PortfolioLineup = {
+type Lineup = {
   id: string;
   projection: number;
   dupRisk: number;
@@ -25,177 +10,381 @@ type PortfolioLineup = {
 
 type BuildResponse = {
   version: string;
-  data_source: SlateStatus & Record<string, any>;
-  params: BuildParams;
-  portfolio: PortfolioLineup[];
+  data_source: {
+    active: boolean;
+    source: string | null;
+    pool_size: number;
+    slate_id: string | null;
+    file: string | null;
+    updated_at: string | null;
+  };
+  params: any;
+  portfolio: Lineup[];
 };
 
 export default function Home() {
-  const [health, setHealth] = useState<string>("checking...");
   const [apiVersion, setApiVersion] = useState<string>("");
-  const [slate, setSlate] = useState<SlateStatus | null>(null);
-  const [correlation, setCorrelation] = useState<number>(0.6);
-  const [simDiversity, setSimDiversity] = useState<number>(0.6);
-  const [ownershipFade, setOwnershipFade] = useState<number>(0.2);
-  const [loading, setLoading] = useState<boolean>(false);
-  const [exporting, setExporting] = useState<boolean>(false);
-  const [portfolio, setPortfolio] = useState<PortfolioLineup[] | null>(null);
+  const [health, setHealth] = useState<string>("unknown");
+
+  const [correlation, setCorrelation] = useState(0.6);
+  const [simDiversity, setSimDiversity] = useState(0.6);
+  const [ownershipFade, setOwnershipFade] = useState(0.2);
+
+  // Extra lineup controls
+  const [uniques, setUniques] = useState(0);
+  const [teamLimit, setTeamLimit] = useState(4);
+  const [stackMin, setStackMin] = useState(0);
+  const [stackMax, setStackMax] = useState(0);
+
+  const [building, setBuilding] = useState(false);
+  const [exporting, setExporting] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const slateActive = !!(slate && slate.active);
 
-  async function refreshSlate() {
-    const r = await fetch("/api/slate");
-    const s = await r.json();
-    setSlate(s);
-  }
+  const [slate, setSlate] = useState<{
+    active: boolean;
+    source: string | null;
+    pool_size: number;
+    slate_id: string | null;
+    file: string | null;
+    updated_at: string | null;
+  } | null>(null);
 
-  useEffect(() => {
-    fetch("/api/health").then(r => r.json()).then(d => setHealth(d.status || JSON.stringify(d))).catch(() => setHealth("error"));
-    fetch("/api/version").then(r => r.json()).then(d => setApiVersion(d.api ?? "")).catch(() => setApiVersion(""));
-    refreshSlate();
-  }, []);
+  const [portfolio, setPortfolio] = useState<Lineup[]>([]);
+  const fileInputRef = useRef<HTMLInputElement>(null);
 
-  async function build() {
-    setLoading(true);
-    setError(null);
+  async function refreshHealth() {
     try {
-      const body: BuildParams = { correlation, sim_diversity: simDiversity, ownership_fade: ownershipFade };
-      const res = await fetch("/api/build", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
-      if (!res.ok) {
-        const msg = await res.text();
-        throw new Error(msg || `Build failed: ${res.status}`);
-      }
-      const data: BuildResponse = await res.json();
-      setPortfolio(data.portfolio || []);
-    } catch (e: any) {
-      setError(e.message ?? "Build failed");
-      setPortfolio(null);
-    } finally {
-      setLoading(false);
+      const h = await fetch("/api/health").then((r) => r.json());
+      setHealth(h?.ok ? "ok" : "down");
+    } catch {
+      setHealth("down");
+    }
+    try {
+      const v = await fetch("/api/version").then((r) => r.json());
+      setApiVersion(v?.version || "");
+    } catch {
+      setApiVersion("");
     }
   }
 
-  async function exportCSV() {
-    setExporting(true);
-    setError(null);
+  async function refreshSlate() {
     try {
-      const body: BuildParams = { correlation, sim_diversity: simDiversity, ownership_fade: ownershipFade };
-      const res = await fetch("/api/export", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+      const s = await fetch("/api/slate").then((r) => {
+        if (r.status === 404) return null;
+        return r.json();
+      });
+      if (s) {
+        setSlate({
+          active: true,
+          source: s.source,
+          pool_size: s.pool_size,
+          file: s.file,
+          slate_id: s.slate_id,
+          updated_at: s.updated_at,
+        });
+      } else {
+        setSlate(null);
+      }
+    } catch {
+      setSlate(null);
+    }
+  }
+
+  useEffect(() => {
+    refreshHealth();
+    refreshSlate();
+  }, []);
+
+  function fmtTime(iso?: string | null) {
+    if (!iso) return "";
+    try {
+      const d = new Date(iso);
+      return d.toLocaleString();
+    } catch {
+      return iso;
+    }
+  }
+
+  // ------------------------
+  // Upload DK CSV
+  // ------------------------
+  async function onUpload(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    if (!file) return;
+
+    setError(null);
+    const fd = new FormData();
+    fd.append("file", file);
+    try {
+      // Proxy route -> FastAPI
+      const r = await fetch("/api/ingest-dk", {
+        method: "POST",
+        body: fd,
+      });
+      if (!r.ok) {
+        const msg = await r.text();
+        setError(msg || "Upload failed");
+        return;
+      }
+      await refreshSlate();
+    } catch (err: any) {
+      setError(err?.message || "Upload failed");
+    } finally {
+      if (fileInputRef.current) fileInputRef.current.value = "";
+    }
+  }
+
+  // ------------------------
+  // Build
+  // ------------------------
+  async function onBuild() {
+    if (!slate?.active) {
+      setError("Upload a DK players CSV to enable building.");
+      return;
+    }
+    setError(null);
+    setBuilding(true);
+    try {
+      const body = {
+        correlation,
+        sim_diversity: simDiversity,
+        ownership_fade: ownershipFade,
+        uniques,
+        team_limit: teamLimit,
+        stack_min: stackMin,
+        stack_max: stackMax,
+      };
+      const res = await fetch("/api/build", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      if (!res.ok) {
+        const msg = await res.text();
+        setError(msg || `Build failed: ${res.status}`);
+        return;
+      }
+      const data: BuildResponse = await res.json();
+      setPortfolio(data.portfolio || []);
+    } catch (err: any) {
+      setError(err?.message || "Build failed");
+    } finally {
+      setBuilding(false);
+    }
+  }
+
+  // ------------------------
+  // Export CSV
+  // ------------------------
+  async function onExportCSV() {
+    if (!slate?.active) {
+      setError("Upload a DK players CSV first.");
+      return;
+    }
+    setError(null);
+    setExporting(true);
+    try {
+      const body = {
+        correlation,
+        sim_diversity: simDiversity,
+        ownership_fade: ownershipFade,
+        uniques,
+        team_limit: teamLimit,
+        stack_min: stackMin,
+        stack_max: stackMax,
+      };
+      const res = await fetch("/api/export", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
       if (!res.ok) throw new Error(`Export failed: ${res.status}`);
-      const text = await res.text();
-      const blob = new Blob([text], { type: "text/csv;charset=utf-8" });
+
+      const blob = await res.blob();
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
-      a.download = "portfolio.csv";
-      document.body.appendChild(a);
+      a.download = "lineups.csv";
       a.click();
       a.remove();
       URL.revokeObjectURL(url);
-    } catch (e: any) {
-      setError(e.message ?? "Export failed");
+    } catch (err: any) {
+      setError(err?.message || "Export failed");
     } finally {
       setExporting(false);
     }
   }
 
-  async function onUpload(e: React.ChangeEvent<HTMLInputElement>) {
-  const file = e.target.files?.[0];
-  if (!file) return;
-
-  const fd = new FormData();
-  fd.append("file", file);
-
-  try {
-    const r = await fetch("http://localhost:8000/ingest/dk-salaries", {
-      method: "POST",
-      body: fd,
-    });
-
-    if (!r.ok) {
-      const msg = await r.text();
-      setError(msg || "Upload failed");
-      return;
-    }
-
-    setError(null);
-    await refreshSlate();
-  } catch (err: any) {
-    setError(err.message || "Upload failed");
-  }
-}
-
-
-  const btn: React.CSSProperties = { padding: "10px 16px", borderRadius: 8, border: "1px solid #ccc", background: "#111", color: "white", width: 180 };
-
   return (
-    <main style={{ maxWidth: 900, margin: "40px auto", padding: 16, fontFamily: "ui-sans-serif, system-ui" }}>
-      <h1 style={{ fontSize: 28, fontWeight: 700, marginBottom: 8 }}>BigTime DFS — Starter</h1>
-      <p style={{ color: "#666", marginBottom: 8 }}>API health: <b>{health}</b>{apiVersion ? ` · v${apiVersion}` : ""}</p>
+    <main style={{ maxWidth: 1000, margin: "40px auto", padding: 16, fontFamily: "ui-sans-serif, system-ui" }}>
+      <h1 style={{ fontSize: 28, fontWeight: 700, marginBottom: 8 }}>
+        BigTime DFS — Starter
+      </h1>
+      <p style={{ color: "#666", marginBottom: 8 }}>
+        API health: <b>{health}</b> {apiVersion ? `· v${apiVersion}` : ""}
+      </p>
 
-      <div style={{ marginBottom: 16, padding: 10, border: "1px dashed #bbb", borderRadius: 8, display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
+      <div style={{ marginBottom: 16, padding: 10, border: "1px dashed #bbb", borderRadius: 8, display: "flex", alignItems: "center", justifyContent: "space-between" }}>
         <div>
           <div style={{ fontWeight: 600 }}>Slate source:</div>
           <div>
-            {slateActive ? (
-              <span style={{ padding: "2px 8px", background: "#e6ffed", border: "1px solid #b7eb8f", borderRadius: 6 }}>Uploaded CSV · {slate?.pool_size ?? 0} players</span>
+            {slate ? (
+              <span style={{ padding: "2px 8px", background: "#e6ffd6", border: "1px solid #58c162", borderRadius: 6 }}>
+                Uploaded CSV - {slate.pool_size} players · {slate.file ?? ""} · {fmtTime(slate.updated_at)}
+              </span>
             ) : (
-              <span style={{ padding: "2px 8px", background: "#fffbe6", border: "1px solid #ffe58f", borderRadius: 6 }}>No slate loaded</span>
+              <span style={{ padding: "2px 8px", background: "#fff6be", border: "1px solid #ffe58f", borderRadius: 6 }}>
+                No slate loaded
+              </span>
             )}
           </div>
         </div>
-        <label style={{ display: "inline-block" }}>
-          <input type="file" accept=".csv" onChange={onUpload} style={{ display: "none" }} />
-          <span style={{ ...btn, background: "#0b5", borderColor: "#0b5" }}>Upload DK CSV</span>
-        </label>
+        <div>
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept=".csv"
+            onChange={onUpload}
+            style={{ display: "none" }}
+          />
+          <button
+            onClick={() => fileInputRef.current?.click()}
+            style={{
+              padding: "8px 14px",
+              borderRadius: 8,
+              border: "1px solid #0a5",
+              background: "#0b5",
+              color: "white",
+              cursor: "pointer",
+            }}
+          >
+            Upload DK CSV
+          </button>
+        </div>
       </div>
 
-      <section style={{ display: "grid", gap: 20, marginBottom: 28 }}>
-        <div>
-          <label>Correlation: {correlation.toFixed(2)}</label>
-          <input type="range" min={0} max={1} step={0.01} value={correlation} onChange={(e) => setCorrelation(parseFloat(e.target.value))} style={{ width: "100%" }} />
-        </div>
-        <div>
-          <label>Sim Diversity: {simDiversity.toFixed(2)}</label>
-          <input type="range" min={0} max={1} step={0.01} value={simDiversity} onChange={(e) => setSimDiversity(parseFloat(e.target.value))} style={{ width: "100%" }} />
-        </div>
-        <div>
-          <label>Ownership Fade: {ownershipFade.toFixed(2)}</label>
-          <input type="range" min={0} max={1} step={0.01} value={ownershipFade} onChange={(e) => setOwnershipFade(parseFloat(e.target.value))} style={{ width: "100%" }} />
-        </div>
+      {/* Sliders */}
+      <div style={{ marginTop: 10 }}>
+        <label>Correlation: {correlation.toFixed(2)}</label>
+        <input
+          type="range"
+          min={0} max={1} step={0.01}
+          value={correlation}
+          onChange={(e) => setCorrelation(parseFloat(e.target.value))}
+          style={{ width: 640 }}
+        />
+      </div>
 
-        <div style={{ display: "flex", gap: 12 }}>
-          <button onClick={build} disabled={loading || !slateActive} style={btn}>
-            {loading ? "Building..." : "Build"}
-          </button>
-          <button onClick={exportCSV} disabled={exporting || !slateActive} style={btn}>
-            {exporting ? "Exporting..." : "Export CSV"}
-          </button>
+      <div style={{ marginTop: 10 }}>
+        <label>Sim Diversity: {simDiversity.toFixed(2)}</label>
+        <input
+          type="range"
+          min={0} max={1} step={0.01}
+          value={simDiversity}
+          onChange={(e) => setSimDiversity(parseFloat(e.target.value))}
+          style={{ width: 640 }}
+        />
+      </div>
+
+      <div style={{ marginTop: 10 }}>
+        <label>Ownership Fade: {ownershipFade.toFixed(2)}</label>
+        <input
+          type="range"
+          min={0} max={1} step={0.01}
+          value={ownershipFade}
+          onChange={(e) => setOwnershipFade(parseFloat(e.target.value))}
+          style={{ width: 640 }}
+        />
+      </div>
+
+      <div style={{ marginTop: 16 }}>
+        <label>Uniques per lineup (required different players): {uniques}</label>
+        <input
+          type="range"
+          min={0} max={5} step={1}
+          value={uniques}
+          onChange={(e) => setUniques(parseInt(e.target.value || "0", 10))}
+          style={{ width: 640 }}
+        />
+      </div>
+
+      <div style={{ marginTop: 16 }}>
+        <label>Max players from same team: {teamLimit}</label>
+        <input
+          type="range"
+          min={2} max={8} step={1}
+          value={teamLimit}
+          onChange={(e) => setTeamLimit(parseInt(e.target.value || "4", 10))}
+          style={{ width: 640 }}
+        />
+      </div>
+
+      <div style={{ marginTop: 16 }}>
+        <label>Preferred stack (min / max): {stackMin} / {stackMax}</label>
+        <div style={{ display: "flex", gap: 8 }}>
+          <input
+            type="number"
+            min={0} max={5}
+            value={stackMin}
+            onChange={(e) => setStackMin(parseInt(e.target.value || "0", 10))}
+            style={{ width: 72 }}
+          />
+          <input
+            type="number"
+            min={0} max={5}
+            value={stackMax}
+            onChange={(e) => setStackMax(parseInt(e.target.value || "0", 10))}
+            style={{ width: 72 }}
+          />
         </div>
-      </section>
+        <div style={{ fontSize: 12, opacity: 0.7, marginTop: 6 }}>
+          Tip: start with uniques 0–2, team limit 4, stack min 0–2. If a build fails, relax settings.
+        </div>
+      </div>
 
-      {!slateActive && <p style={{ color: "#a56a00" }}>Upload a DK players CSV to enable building.</p>}
+      <div style={{ display: "flex", gap: 12, marginTop: 16 }}>
+        <button
+          disabled={building}
+          onClick={onBuild}
+          style={{ padding: "8px 18px", borderRadius: 8, border: "1px solid #555", background: "#222", color: "#eee" }}
+        >
+          {building ? "Building..." : "Build"}
+        </button>
+        <button
+          disabled={exporting}
+          onClick={onExportCSV}
+          style={{ padding: "8px 18px", borderRadius: 8, border: "1px solid #555", background: "#222", color: "#eee" }}
+        >
+          {exporting ? "Exporting..." : "Export CSV"}
+        </button>
+      </div>
 
-      {error && <p style={{ color: "crimson" }}>{error}</p>}
+      {!slate?.active && (
+        <p style={{ color: "#d4a500", marginTop: 12 }}>
+          Upload a DK players CSV to enable building.
+        </p>
+      )}
+      {error && <p style={{ color: "#e55", marginTop: 10 }}>{error}</p>}
 
-      {portfolio && slateActive && (
-        <table style={{ width: "100%", borderCollapse: "collapse" }}>
+      {/* Results table */}
+      {portfolio.length > 0 && (
+        <table style={{ width: "100%", marginTop: 20, borderCollapse: "collapse" }}>
           <thead>
-            <tr>
-              <th style={{ textAlign: "left", borderBottom: "1px solid #ddd", padding: 8 }}>ID</th>
-              <th style={{ textAlign: "right", borderBottom: "1px solid #ddd", padding: 8 }}>Projection</th>
-              <th style={{ textAlign: "right", borderBottom: "1px solid #ddd", padding: 8 }}>Dup Risk</th>
-              <th style={{ textAlign: "right", borderBottom: "1px solid #ddd", padding: 8 }}>Top 1% (sim)</th>
-              <th style={{ textAlign: "left", borderBottom: "1px solid #ddd", padding: 8 }}>Players</th>
+            <tr style={{ borderBottom: "1px solid #444" }}>
+              <th style={{ textAlign: "left", padding: 8 }}>ID</th>
+              <th style={{ textAlign: "right", padding: 8 }}>Projection</th>
+              <th style={{ textAlign: "right", padding: 8 }}>Dup Risk</th>
+              <th style={{ textAlign: "right", padding: 8 }}>Top 1% (sim)</th>
+              <th style={{ textAlign: "left", padding: 8 }}>Players</th>
             </tr>
           </thead>
           <tbody>
             {portfolio.map((lu) => (
-              <tr key={lu.id}>
+              <tr key={lu.id} style={{ borderBottom: "1px solid #333" }}>
                 <td style={{ padding: 8 }}>{lu.id}</td>
                 <td style={{ padding: 8, textAlign: "right" }}>{lu.projection.toFixed(2)}</td>
-                <td style={{ padding: 8, textAlign: "right" }}>{(lu.dupRisk*100).toFixed(0)}%</td>
-                <td style={{ padding: 8, textAlign: "right" }}>{(lu.top1p*100).toFixed(1)}%</td>
+                <td style={{ padding: 8, textAlign: "right" }}>{(lu.dupRisk * 100).toFixed(0)}%</td>
+                <td style={{ padding: 8, textAlign: "right" }}>{(lu.top1p * 100).toFixed(1)}%</td>
                 <td style={{ padding: 8 }}>{lu.players.join(", ")}</td>
               </tr>
             ))}
