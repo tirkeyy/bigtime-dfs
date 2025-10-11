@@ -1,19 +1,24 @@
-﻿# .gitignore
-# Node
-apps/ui/node_modules
-apps/ui/.next
-apps/ui/.turbo
+﻿# Node (UI)
+apps/ui/node_modules/
+apps/ui/.next/
+apps/ui/.turbo/
 npm-debug.log*
-data/slate.json
 
-
-# Python
+# Python (API)
 __pycache__/
 *.pyc
-apps/api/.venv
+apps/api/.venv/
 
-# Docker / misc
-*.DS_Store
+# Runtime / local state
+data/slate.json
+*.sqlite
+
+# Secrets
 .env
+.env.local
 
-*.zip
+# OS/editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
