@@ -22,3 +22,38 @@ data/slate.json
 Thumbs.db
 .vscode/
 .idea/
+
+# Node
+apps/ui/node_modules/
+apps/ui/.next/
+apps/ui/.turbo/
+npm-debug.log*
+*.log
+
+# Python (API)
+__pycache__/
+*.pyc
+apps/api/.venv/
+apps/api/.pytest_cache/
+.coverage
+
+# Local runtime / caches
+data/slate.json
+*.sqlite
+logs/
+tmp/
+
+# Docker/OS/editor noise
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Env files
+.env
+.env.local
+
+# Optional: ignore arbitrary CSVs but keep our sample
+*.csv
+!sample_dk_players.csv
+
