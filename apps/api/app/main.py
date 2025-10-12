@@ -1,294 +1,274 @@
-from __future__ import annotations
-
-from fastapi import FastAPI, UploadFile, File, HTTPException
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import Response
-from pydantic import BaseModel, Field, ConfigDict
-from typing import Any, Dict, List, Optional
-from datetime import datetime, timezone
 import csv
 import io
-import json
-import random as rnd
-import os
+import math
+import random
+import time
+from typing import Any, Dict, List, Optional, Tuple
 
+from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, Field
 
-# --------------------------------------------------------------------------------------
-# App / version
-# --------------------------------------------------------------------------------------
-API_VERSION = "0.1.8"  # bump after dup-fix
+API_VERSION = "0.1.9"
 
-app = FastAPI(title="BigTime DFS API", version=API_VERSION)
+app = FastAPI(title="BigTime DFS API")
 
-# Local dev UI origin
+# CORS – UI talks to http://localhost:3000
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:3000"],
+    allow_origins=["http://localhost:3000", "http://127.0.0.1:3000"],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
-DATA_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), "..", "data")
-DATA_DIR = os.path.abspath(DATA_DIR)
-os.makedirs(DATA_DIR, exist_ok=True)
-SLATE_JSON = os.path.join(DATA_DIR, "slate.json")
+# -----------------------
+# In-memory “database”
+# -----------------------
+SLATE: List[Dict[str, Any]] = []
+SLATE_META: Dict[str, Any] = {}
+LAST_CONTEST_KEY = "nfl_classic"  # default until UI sends something else
 
-# In-memory pool
-POOL: List[Dict[str, Any]] = []  # each: {id,name,team,proj,own,game,pos}
-SLATE_META: Dict[str, Any] = {
-    "active": False,
-    "source": "none",
-    "pool_size": 0,
-    "slate_id": None,
-    "updated_at": None,
-    "file": None,
+
+# -----------------------
+# Contest templates
+# -----------------------
+CONTESTS: Dict[str, Dict[str, Any]] = {
+    # NFL — Classic (DK main slate)
+    "nfl_classic": {
+        "sport": "NFL",
+        "cap": 50000,
+        # slots are roster positions (not the player's position) DK-style
+        "slots": ["QB", "RB", "RB", "WR", "WR", "WR", "TE", "FLEX", "DST"],
+        # Which player POS can fill each slot
+        "slot_rules": {
+            "QB": {"QB"},
+            "RB": {"RB"},
+            "WR": {"WR"},
+            "TE": {"TE"},
+            "DST": {"DST"},
+            "FLEX": {"RB", "WR", "TE"},
+        },
+        # Use this when we need a baseline projection fallback from salary
+        "proj_slope": 0.006,  # ~ 24 pts at $8k, ~ 18 pts at $6k, small bias
+        "proj_base": 2.0,
+        # Disqualify clearly out/suspended early
+        "bad_status": {"O", "IR", "D", "SUS", "NA"},
+    },
 }
 
-
-# --------------------------------------------------------------------------------------
-# Models
-# --------------------------------------------------------------------------------------
+# --------------------------------
+# Request / Response models
+# --------------------------------
 class BuildRequest(BaseModel):
-    model_config = ConfigDict(populate_by_name=True, ser_json_timedelta="iso8601")
-    correlation: float = Field(ge=0.0, le=1.0, description="Correlation factor [0..1]")
-    sim_diversity: float = Field(ge=0.0, le=1.0, description="Simulation diversity [0..1]")
-    ownership_fade: float = Field(ge=0.0, le=1.0, description="Ownership fade [0..1]")
-    uniques: int = Field(ge=0, default=0, description="Required different players per lineup")
-    max_team: int = Field(ge=1, default=4, description="Max players from same team")
-    stack_min: int = Field(ge=0, default=0, description="Preferred minimum stack size (soft)")
-    stack_max: int = Field(ge=0, default=0, description="Preferred maximum stack size (soft)")
+    # knobs (same as UI)
+    correlation: float = Field(0.6, ge=0.0, le=1.0)
+    sim_diversity: float = Field(0.6, ge=0.0, le=1.0)
+    ownership_fade: float = Field(0.2, ge=0.0, le=1.0)
+    uniques: int = Field(0, ge=0)
+    max_from_team: int = Field(8, ge=1, le=10)
+    stack_min: int = Field(0, ge=0)
+    stack_max: int = Field(0, ge=0)
+    count: int = Field(5, ge=1, le=200)
+    contest: str = Field("nfl_classic", description="contest key, e.g. nfl_classic")
+
+
+class Player(BaseModel):
+    id: str
+    name: str
+    pos: str
+    team: str
+    salary: int
+    proj: float
+    status: str = ""
 
 
 class Lineup(BaseModel):
     id: str
     projection: float
-    dup_risk: float = 0.0
-    top1p: float = 0.0
-    players: List[str]
+    salary: int
+    dup_risk: int
+    top1p_sim: float
+    players: List[Player]
 
 
 class BuildResponse(BaseModel):
-    version: str = Field(default=API_VERSION)
-    data_source: Dict[str, Any]
-    params: BuildRequest
-    portfolio: List[Lineup]
+    version: str
+    contest: str
+    params: Dict[str, Any]
+    pool_size: int
+    notes: List[str]
+    lineups: List[Lineup]
 
 
-# --------------------------------------------------------------------------------------
-# Helpers: slate persistence
-# --------------------------------------------------------------------------------------
-def _now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
+# -----------------------
+# Utilities
+# -----------------------
+def _to_int(val: str) -> int:
+    if val is None:
+        return 0
+    s = str(val).replace("$", "").replace(",", "").strip()
+    return int(s) if s.isdigit() else int(float(s)) if s else 0
 
 
-def _save_slate_meta() -> None:
-    meta = dict(SLATE_META)
-    meta["pool_size"] = len(POOL)
-    with open(SLATE_JSON, "w", encoding="utf-8") as f:
-        json.dump(meta, f, indent=2)
+def _to_float(val: str) -> float:
+    if val is None:
+        return 0.0
+    s = str(val).strip().replace("%", "")
+    try:
+        return float(s)
+    except Exception:
+        return 0.0
 
 
-def _load_slate_meta() -> None:
-    global SLATE_META
-    if os.path.exists(SLATE_JSON):
-        try:
-            with open(SLATE_JSON, "r", encoding="utf-8") as f:
-                meta = json.load(f)
-            # keep only known keys
-            SLATE_META.update({
-                "active": bool(meta.get("active")),
-                "source": meta.get("source") or "none",
-                "pool_size": int(meta.get("pool_size") or 0),
-                "slate_id": meta.get("slate_id"),
-                "updated_at": meta.get("updated_at"),
-                "file": meta.get("file"),
-            })
-        except Exception:
-            # ignore bad file
-            pass
+def _split_positions(value: str) -> List[str]:
+    if not value:
+        return []
+    # DK shows "QB/RB/WR/TE" for roster eligibilities sometimes; we want the primary player POS as well
+    return [p.strip().upper() for p in value.replace(" ", "").split("/") if p.strip()]
 
 
-# Load persisted meta at boot (note: POOL is in-memory only for now)
-_load_slate_meta()
+def _primary_pos(row: Dict[str, str]) -> str:
+    # Player's main position can be in "Position" or (less ideal) the first of "Roster Position"
+    p = (row.get("Position") or row.get("Position*") or "").strip().upper()
+    if p:
+        return p
+    elig = _split_positions(row.get("Roster Position", ""))
+    return elig[0] if elig else ""
 
 
-# --------------------------------------------------------------------------------------
-# Helpers: DK CSV parsing (robust to minor header variants)
-# --------------------------------------------------------------------------------------
-REQUIRED_COLS = {"Name", "ID", "TeamAbbrev", "Salary"}
-
-
-def _get(row: Dict[str, str], *keys: str) -> str:
-    for k in keys:
-        if k in row and row[k] is not None:
-            v = str(row[k]).strip()
-            if v != "":
-                return v
+def _player_status(row: Dict[str, str]) -> str:
+    # DK headers vary by sport/season
+    for k in ("Injury Indicator", "Status", "Injury Status", "Injury"):
+        v = (row.get(k) or "").strip().upper()
+        if v:
+            return v
     return ""
 
 
-def parse_dk_csv(file_bytes: bytes) -> List[Dict[str, Any]]:
-    """
-    Parses a DK export CSV into a normalized pool list:
-    {id, name, team, proj, own, game, pos}
-    Tries to be resilient to header variations (Roster Position/Positions, AvgPointsPerGame, etc).
-    """
-    text = file_bytes.decode("utf-8", errors="ignore")
-    reader = csv.DictReader(io.StringIO(text))
-    header = set(h.strip() for h in (reader.fieldnames or []))
+def _player_team(row: Dict[str, str]) -> str:
+    return (row.get("TeamAbbrev") or row.get("Team") or "").strip().upper()
 
-    missing = REQUIRED_COLS - header
-    if missing:
-        # Accept "Roster Position" as a replacement for "Position"
-        # but ID/Name/TeamAbbrev/Salary must exist
-        raise HTTPException(
-            status_code=422,
-            detail=f"Missing required columns: {', '.join(sorted(missing))}",
-        )
+
+def _player_name(row: Dict[str, str]) -> str:
+    # Prefer simple "Name"; DK also has "Name + ID"
+    n = (row.get("Name") or "").strip()
+    if n:
+        return n
+    n_plus = (row.get("Name + ID") or "").strip()
+    if n_plus and " (" in n_plus:
+        return n_plus.split(" (", 1)[0].strip()
+    return n_plus or "Unknown"
+
+
+def _player_id(row: Dict[str, str]) -> str:
+    # DK has "ID" as pure numeric; fall back to suffix of "Name + ID"
+    pid = (row.get("ID") or "").strip()
+    if pid:
+        return pid
+    n_plus = (row.get("Name + ID") or "").strip()
+    if n_plus.endswith(")"):
+        try:
+            inside = n_plus.rsplit("(", 1)[1][:-1]
+            return inside
+        except Exception:
+            pass
+    return f"U{abs(hash(str(row)))%1_000_000}"
+
+
+def _player_proj(row: Dict[str, str], contest_key: str) -> float:
+    # Sources: AvgPointsPerGame / FPPG / Proj
+    for k in ("AvgPointsPerGame", "FPPG", "Proj", "Projection"):
+        v = _to_float(row.get(k, ""))
+        if v > 0:
+            return v
+    # Fallback from salary (ensures studs aren't 0 when DK omits FPPG early season)
+    salary = _to_int(row.get("Salary", "0"))
+    meta = CONTESTS.get(contest_key, {})
+    base = float(meta.get("proj_base", 2.0))
+    slope = float(meta.get("proj_slope", 0.006))
+    return round(base + slope * salary, 2)
+
+
+def _salary_cap(contest_key: str) -> int:
+    meta = CONTESTS.get(contest_key, {})
+    return int(meta.get("cap", 50000))
+
+
+def _slot_can_take(slot: str, pos: str, contest_key: str) -> bool:
+    rules = CONTESTS[contest_key]["slot_rules"]
+    return pos.upper() in rules[slot]
+
+
+def _is_bad_status(status: str, contest_key: str) -> bool:
+    if not status:
+        return False
+    bad = CONTESTS[contest_key].get("bad_status", set())
+    return status.upper() in bad
+
+
+# -----------------------
+# Ingest DK CSV
+# -----------------------
+@app.post("/ingest-dk")
+async def ingest_dk(file: UploadFile = File(...)) -> Dict[str, Any]:
+    global SLATE, SLATE_META
+    content = await file.read()
+    text = content.decode("utf-8", errors="ignore")
+    reader = csv.DictReader(io.StringIO(text))
+
+    # Which contest we’re preparing for most likely (keep last used)
+    contest_key = LAST_CONTEST_KEY
 
     pool: List[Dict[str, Any]] = []
-
     for row in reader:
-        pid = _get(row, "ID")
-        name = _get(row, "Name")
-        team = _get(row, "TeamAbbrev")
-        salary_s = _get(row, "Salary")
-        pos_raw = _get(row, "Roster Position", "Roster Positions", "Position", "Positions")
-        game = _get(row, "Game Info", "Game", "GameInfo")
+        name = _player_name(row)
+        pid = _player_id(row)
+        pos = _primary_pos(row)
+        team = _player_team(row)
+        salary = _to_int(row.get("Salary", "0"))
+        proj = _player_proj(row, contest_key)
+        status = _player_status(row)
 
-        # projection: prefer AvgPointsPerGame if present; fallback to simple salary scaling
-        proj_s = _get(row, "AvgPointsPerGame", "FPPG", "Projection", "Proj")
-        try:
-            proj = float(proj_s)
-        except Exception:
-            try:
-                proj = float(salary_s) / 100.0  # crude fallback
-            except Exception:
-                proj = 0.0
+        if not pos or not team or salary <= 0:
+            continue  # malformed rows out
 
-        own_s = _get(row, "Ownership", "Own", "Proj Own", "Projected Ownership")
-        try:
-            own = float(own_s)
-            # if looks like a percent, normalize
-            if own > 1.5:
-                own = own / 100.0
-        except Exception:
-            own = 0.0
-
-        pos = [p.strip().upper() for p in pos_raw.replace("/", ",").split(",") if p.strip()] if pos_raw else []
+        # Drop clearly out/suspended
+        if _is_bad_status(status, contest_key):
+            continue
 
         pool.append(
             {
                 "id": pid,
                 "name": name,
-                "team": team,
-                "proj": float(proj),
-                "own": float(own),
-                "game": game,
                 "pos": pos,
+                "team": team,
+                "salary": salary,
+                "proj": proj,
+                "status": status,
+                # Roster eligibility (e.g. “RB/WR/TE”); default to primary
+                "elig": set(_split_positions(row.get("Roster Position", ""))) or {pos},
             }
         )
 
-    return pool
+    if not pool:
+        raise HTTPException(status_code=422, detail="No usable rows found in CSV.")
+
+    SLATE = pool
+    SLATE_META = {
+        "ok": True,
+        "pool_size": len(pool),
+        "updated_at": time.time(),
+        "filename": getattr(file, "filename", "upload.csv"),
+    }
+    return {"ok": True, "pool_size": len(pool), "slate_id": f"dk_{time.time()}"}
 
 
-# --------------------------------------------------------------------------------------
-# Builder utilities (with no-dup fix)
-# --------------------------------------------------------------------------------------
-def _canon_name(name: str) -> str:
-    n = (name or "").strip().lower()
-    # remove common showdown marker
-    n = n.replace(" (cpt)", "").replace("(cpt)", "")
-    # squeeze spaces + remove periods
-    n = n.replace(".", " ")
-    return " ".join(n.split())
+@app.get("/slate")
+def slate() -> Dict[str, Any]:
+    return {"ok": True, "pool_size": len(SLATE), "meta": SLATE_META}
 
 
-def _player_key(p: Dict[str, Any]) -> str:
-    pid = str(p.get("id") or "").strip()
-    if pid:
-        return f"id:{pid}"
-    return f"name:{_canon_name(p.get('name') or '')}"
-
-
-def base_weight(p: Dict[str, Any], params: BuildRequest) -> float:
-    # simple: projection up, ownership fade down
-    w = max(p["proj"], 0.0) + 1.0
-    if params.ownership_fade > 0 and p.get("own", 0.0) > 0:
-        w *= (1.0 - params.ownership_fade * p["own"])  # fade popular
-        if w < 0:
-            w = 0.0
-    return w
-
-
-def pick_lineup(pool: List[Dict[str, Any]], params: BuildRequest) -> Optional[List[Dict[str, Any]]]:
-    ROSTER_SIZE = 5  # keep simple; adjust later per sport
-
-    lineup: List[Dict[str, Any]] = []
-    team_counts: Dict[str, int] = {}
-    seen_keys: set[str] = set()
-
-    # start with a weighted pick
-    weights = [base_weight(p, params) for p in pool]
-    if sum(weights) <= 0:
-        return None
-    first = rnd.choices(pool, weights=weights, k=1)[0]
-    lineup.append(first)
-    team_counts[first["team"]] = 1
-    seen_keys.add(_player_key(first))
-
-    while len(lineup) < ROSTER_SIZE:
-        dyn_w: List[float] = []
-        for p in pool:
-            key = _player_key(p)
-
-            # No duplicate players in same lineup
-            if key in seen_keys:
-                dyn_w.append(0.0)
-                continue
-
-            # Team constraint
-            if team_counts.get(p["team"], 0) >= params.max_team:
-                dyn_w.append(0.0)
-                continue
-
-            w = base_weight(p, params)
-
-            # soft correlation bonus for same team
-            if params.correlation > 0 and team_counts:
-                bonus = 1.0 + params.correlation * (team_counts.get(p["team"], 0) * 0.3)
-                w *= bonus
-
-            dyn_w.append(max(w, 0.0))
-
-        if sum(dyn_w) <= 0:
-            return None
-
-        nxt = rnd.choices(pool, weights=dyn_w, k=1)[0]
-        lineup.append(nxt)
-        team_counts[nxt["team"]] = team_counts.get(nxt["team"], 0) + 1
-        seen_keys.add(_player_key(nxt))
-
-    # soft stack bounds
-    if params.stack_min or params.stack_max:
-        largest_stack = max(team_counts.values() or [1])
-        if params.stack_min and largest_stack < params.stack_min:
-            pass  # soft: allow
-        if params.stack_max and largest_stack > params.stack_max:
-            return None
-
-    return lineup
-
-
-def score_lineup(players: List[Dict[str, Any]]) -> float:
-    # naïve sum of projections
-    return float(sum(max(p["proj"], 0.0) for p in players))
-
-
-# --------------------------------------------------------------------------------------
-# Endpoints
-# --------------------------------------------------------------------------------------
 @app.get("/health")
 def health() -> Dict[str, Any]:
     return {"ok": True}
@@ -296,117 +276,185 @@ def health() -> Dict[str, Any]:
 
 @app.get("/version")
 def version() -> Dict[str, Any]:
-    return {"version": API_VERSION}
+    return {"v": API_VERSION}
 
 
-@app.get("/slate")
-def get_slate() -> Dict[str, Any]:
-    meta = dict(SLATE_META)
-    meta["pool_size"] = len(POOL)
-    return meta
+# -----------------------
+# Builder (NFL Classic)
+# -----------------------
+def _group_by_pos(pool: List[Dict[str, Any]]) -> Dict[str, List[Dict[str, Any]]]:
+    g: Dict[str, List[Dict[str, Any]]] = {}
+    for p in pool:
+        g.setdefault(p["pos"], []).append(p)
+    for k in g:
+        # higher projection first, then salary (spend up bias)
+        g[k].sort(key=lambda r: (r["proj"], r["salary"]), reverse=True)
+    return g
 
 
-@app.post("/ingest-dk")
-async def ingest_dk(file: UploadFile = File(...)) -> Dict[str, Any]:
+def _can_place(player: Dict[str, Any], slot: str, contest_key: str) -> bool:
+    return (player["pos"] in CONTESTS[contest_key]["slot_rules"].get(slot, set())) or (
+        slot == "FLEX" and player["pos"] in {"RB", "WR", "TE"}
+    )
+
+
+def _lineup_ok(lineup: List[Dict[str, Any]], contest_key: str) -> bool:
+    # No duplicate players within a lineup
+    ids = [p["id"] for p in lineup]
+    return len(ids) == len(set(ids))
+
+
+def _spent(lineup: List[Dict[str, Any]]) -> int:
+    return sum(p["salary"] for p in lineup)
+
+
+def _proj(lineup: List[Dict[str, Any]]) -> float:
+    return round(sum(p["proj"] for p in lineup), 2)
+
+
+def _make_lineup(pool: List[Dict[str, Any]], contest_key: str, rng: random.Random) -> Optional[List[Dict[str, Any]]]:
     """
-    Upload DK salaries CSV -> normalize -> set as active pool.
-    Persists minimal slate metadata to data/slate.json (for UI display).
+    Simple stochastic constructive search:
+      - Walk slots in order, pick the best-scoring candidate that fits
+      - Keep budget feasibility for remaining slots
+      - Add small random jitter to avoid identical builds
     """
-    try:
-        content = await file.read()
-        pool = parse_dk_csv(content)
-        if not pool:
-            raise HTTPException(status_code=422, detail="Parsed pool is empty")
+    meta = CONTESTS[contest_key]
+    slots: List[str] = meta["slots"][:]
+    cap = meta["cap"]
 
-        # Swap in
-        global POOL, SLATE_META
-        POOL = pool
-        SLATE_META.update(
-            {
-                "active": True,
-                "source": "uploaded_csv",
-                "pool_size": len(POOL),
-                "slate_id": f"dk_{_now_iso()}",
-                "updated_at": _now_iso(),
-                "file": file.filename or "upload.csv",
-            }
-        )
-        _save_slate_meta()
+    # Pre-shuffle slots slightly so FLEX isn’t always last (occasionally leads to better spend)
+    if rng.random() < 0.25:
+        slots = slots[:-2] + [slots[-1], slots[-2]]
 
-        return {"ok": True, "pool_size": len(POOL), "slate_id": SLATE_META["slate_id"]}
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Ingest failed: {e}") from e
+    lineup: List[Dict[str, Any]] = []
+    used_ids: set = set()
+
+    # Pre-sort by (proj + tiny salary bonus) to “spend up” naturally
+    order = sorted(
+        pool,
+        key=lambda r: (r["proj"] + 0.0005 * r["salary"] + rng.random() * 0.01),
+        reverse=True,
+    )
+
+    for i, slot in enumerate(slots):
+        remaining = len(slots) - (i + 1)
+
+        # min salary you must save for the rest: assume $2500 floor per slot (DST/TE floor-ish)
+        min_future = remaining * 2500
+        spent_so_far = _spent(lineup)
+        budget_for_slot = cap - spent_so_far - min_future
+        if budget_for_slot < 2500:
+            return None  # infeasible
+
+        picked = None
+        for cand in order:
+            if cand["id"] in used_ids:
+                continue
+            if not _can_place(cand, slot, contest_key):
+                continue
+            if cand["salary"] > budget_for_slot:
+                continue
+            picked = cand
+            # small chance to skip a “perfect” to diversify
+            if rng.random() < 0.07:
+                continue
+            break
+
+        if not picked:
+            return None
+        lineup.append(picked)
+        used_ids.add(picked["id"])
+
+    # Final sanity
+    if not _lineup_ok(lineup, contest_key):
+        return None
+    # Try to avoid extreme underspend: require ≥ 48.5k unless cap is impossible
+    if _spent(lineup) < cap - 1500:
+        # one pass: try to swap cheapest piece up
+        lineup.sort(key=lambda p: p["salary"])
+        for idx, p in enumerate(lineup):
+            slot = meta["slots"][idx] if idx < len(meta["slots"]) else "FLEX"
+            budget_now = cap - (_spent(lineup) - p["salary"])
+            # find a pricier replacement that fits
+            better = [
+                q for q in pool
+                if q["id"] not in {pl["id"] for pl in lineup}
+                and _can_place(q, slot, contest_key)
+                and q["salary"] <= budget_now
+                and q["salary"] > p["salary"]
+            ]
+            if better:
+                better.sort(key=lambda r: (r["proj"], r["salary"]), reverse=True)
+                lineup[idx] = better[0]
+                break
+
+    return lineup
+
+
+def _distinct_enough(new_ids: set, existing_lineups: List[List[Dict[str, Any]]], uniques: int) -> bool:
+    if uniques <= 0:
+        return True
+    for L in existing_lineups:
+        ids = {p["id"] for p in L}
+        if len(new_ids - ids) < uniques:
+            return False
+    return True
 
 
 @app.post("/build", response_model=BuildResponse)
-def build(params: BuildRequest) -> BuildResponse:
-    if not SLATE_META.get("active") or not POOL:
-        raise HTTPException(status_code=400, detail="No slate loaded")
+def build(req: BuildRequest) -> BuildResponse:
+    global LAST_CONTEST_KEY
+    if not SLATE:
+        raise HTTPException(status_code=422, detail="No slate loaded")
 
-    # seed randomness so different sliders -> different samples
-    seed_val = int((params.correlation * 1000) + (params.sim_diversity * 10000) + (params.ownership_fade * 100000))
-    seed_val ^= int(datetime.utcnow().timestamp())  # add time entropy so button clicks vary
-    rnd.seed(seed_val)
+    contest_key = req.contest or "nfl_classic"
+    if contest_key not in CONTESTS:
+        raise HTTPException(status_code=422, detail=f"Unknown contest '{contest_key}'")
+    LAST_CONTEST_KEY = contest_key
 
-    portfolio: List[Lineup] = []
-    built_keys: List[List[str]] = []  # for "uniques per lineup" across already-built lineups
+    # Filter pool to only positions that appear in this contest
+    valid_pos = set()
+    for s in CONTESTS[contest_key]["slots"]:
+        valid_pos |= CONTESTS[contest_key]["slot_rules"][s]
+    pool = [p for p in SLATE if p["pos"] in valid_pos]
+    if len(pool) < len(CONTESTS[contest_key]["slots"]) * 2:
+        raise HTTPException(status_code=422, detail="Slate too small for contest template")
 
-    TARGET = 5
+    rng = random.Random(1337 + int(time.time()) // 5)  # rotates a bit
+
+    lineups: List[List[Dict[str, Any]]] = []
     attempts = 0
-    while len(portfolio) < TARGET and attempts < 400:
+    max_attempts = max(200, req.count * 60)
+
+    while len(lineups) < req.count and attempts < max_attempts:
         attempts += 1
-        lu = pick_lineup(POOL, params)
-        if not lu:
+        LU = _make_lineup(pool, contest_key, rng)
+        if not LU:
             continue
+        ids = {p["id"] for p in LU}
+        if not _distinct_enough(ids, lineups, req.uniques):
+            continue
+        lineups.append(LU)
 
-        # enforce "uniques per lineup" across built lineups using canonical keys
-        if params.uniques > 0 and built_keys:
-            new_keys = {_player_key(p) for p in lu}
-            conflict = False
-            for bk in built_keys:
-                same = len(new_keys & set(bk))
-                if (5 - same) < params.uniques:
-                    conflict = True
-                    break
-            if conflict:
-                continue
-
-        proj = score_lineup(lu)
-        names = [p["name"] for p in lu]
-
-        # very rough dup risk / top1%
-        dup_risk = 0.13  # placeholder
-        top1p = max(0.0, min(0.1, proj / 2000.0))
-
-        lineup_id = f"L{len(portfolio)+1:03d}"
-        portfolio.append(
+    out_lineups: List[Lineup] = []
+    for i, L in enumerate(lineups, start=1):
+        out_lineups.append(
             Lineup(
-                id=lineup_id,
-                projection=round(proj, 2),
-                dup_risk=dup_risk,
-                top1p=top1p,
-                players=names,
+                id=f"L{i:03d}",
+                projection=_proj(L),
+                salary=_spent(L),
+                dup_risk=0,
+                top1p_sim=0.0,
+                players=[Player(**p) for p in L],
             )
-        )
-        built_keys.append([_player_key(p) for p in lu])
-
-    if len(portfolio) == 0:
-        raise HTTPException(
-            status_code=422,
-            detail=f"UNABLE_TO_BUILD: built=0 requested={TARGET} attempts={attempts}",
         )
 
     return BuildResponse(
-        data_source={
-            "active": SLATE_META.get("active", False),
-            "source": SLATE_META.get("source"),
-            "pool_size": len(POOL),
-            "slate_id": SLATE_META.get("slate_id"),
-            "updated_at": SLATE_META.get("updated_at"),
-            "file": SLATE_META.get("file"),
-        },
-        params=params,
-        portfolio=portfolio,
+        version=API_VERSION,
+        contest="NFL — Classic",
+        params=req.dict(),
+        pool_size=len(pool),
+        notes=["built_ok" if out_lineups else "no_build"],
+        lineups=out_lineups,
     )
