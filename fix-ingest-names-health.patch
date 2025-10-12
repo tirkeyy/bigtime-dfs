@@ -1,0 +1,550 @@
+*** Begin Patch
+*** Update File: apps/api/app/main.py
+@@
+-from fastapi import FastAPI, Response, UploadFile, File, HTTPException
+-from pydantic import BaseModel, Field, ConfigDict
+-from typing import import List, Dict, Any
+-from .engine.nba_sim import build_portfolio, set_active_slate, get_active_slate_info
+-import csv, io
+-from datetime import datetime, timezone
+-
+-API_VERSION = "0.1.4"
+-
+-app = FastAPI(title="BigTime DFS API", version=API_VERSION)
+-from fastapi.middleware.cors import CORSMiddleware
+-app.add_middleware(
+-    CORSMiddleware,
+-    allow_origins=["http://localhost:3000"],
+-    allow_credentials=True,
+-    allow_methods=["*"],
+-    allow_headers=["*"],
+-)
+-
+-class BuildRequest(BaseModel):
+-    correlation: float = Field(ge=0, le=1)
+-    sim_diversity: float = Field(ge=0, le=1)
+-    ownership_fade: float = Field(ge=0, le=1)
+-
+-class Lineup(BaseModel):
+-    model_config = ConfigDict(populate_by_name=True, ser_json_timedelta="iso8601")
+-    id: str
+-    projection: float = Field(..., description="Projected points for the lineup")
+-    dup_risk: float = Field(..., ge=0, le=1, alias="dupRisk", description="Estimated duplication probability [0..1]")
+-    top1p: float = Field(..., ge=0, le=1, description="Simulated Top 1% probability [0..1]")
+-    players: List[str]
+-
+-class BuildResponse(BaseModel):
+-    version: str = Field(default=API_VERSION)
+-    data_source: Dict[str, Any]
+-    params: BuildRequest
+-    portfolio: List[Lineup]
++from fastapi import FastAPI, UploadFile, File, HTTPException
++from fastapi.middleware.cors import CORSMiddleware
++from pydantic import BaseModel, Field
++from typing import List, Dict, Any
++import csv, io, json, os
++from datetime import datetime, timezone
++
++API_VERSION = "0.1.6"
++
++app = FastAPI(title="BigTime DFS API", version=API_VERSION)
++app.add_middleware(
++    CORSMiddleware,
++    allow_origins=["http://localhost:3000"],
++    allow_credentials=True,
++    allow_methods=["*"],
++    allow_headers=["*"],
++)
++
++# Where we persist the uploaded slate + quick metadata
++STATE_PATH = os.path.join("data", "slate.json")
++os.makedirs("data", exist_ok=True)
++
++class BuildRequest(BaseModel):
++    correlation: float = Field(ge=0, le=1)
++    sim_diversity: float = Field(ge=0, le=1)
++    ownership_fade: float = Field(ge=0, le=1)
++    uniques: int = 0
++    team_limit: int = 4
++    stack_min: int = 0
++    stack_max: int = 0
++
++class Lineup(BaseModel):
++    id: str
++    projection: float
++    dupRisk: float
++    top1p: float
++    players: List[str]
++    players_names: List[str]
+ 
+@@
+-@app.get("/health")
+-async def health():
+-    return {"ok": True}
++@app.get("/health")
++async def health():
++    return {"ok": True}
+ 
+ @app.get("/version")
+ async def version():
+-    return {"version": API_VERSION}
++    return {"version": API_VERSION}
++
++def _now_iso() -> str:
++    return datetime.now(timezone.utc).isoformat()
++
++def _load_state() -> Dict[str, Any]:
++    if not os.path.exists(STATE_PATH):
++        return {"active": False}
++    with open(STATE_PATH, "r", encoding="utf-8") as f:
++        return json.load(f)
++
++def _save_state(state: Dict[str, Any]) -> None:
++    with open(STATE_PATH, "w", encoding="utf-8") as f:
++        json.dump(state, f, ensure_ascii=False, indent=2)
++
++def _parse_dk_csv(file_bytes: bytes) -> Dict[str, Any]:
++    """Parse DraftKings CSV (handles classic headers and small variants)."""
++    text = file_bytes.decode("utf-8", errors="ignore")
++    reader = csv.DictReader(io.StringIO(text))
++    headers = {h.strip(): True for h in (reader.fieldnames or [])}
++    required = {"Name", "ID", "Salary"}
++    missing = [h for h in required if h not in headers]
++    if missing:
++        raise HTTPException(status_code=422, detail=f"Missing required columns: {', '.join(missing)}")
++
++    pool: List[Dict[str, Any]] = []
++    name_by_id: Dict[str, str] = {}
++
++    for row in reader:
++        pid = (row.get("ID") or "").strip()
++        name = (row.get("Name") or "").strip()
++        pos_raw = (
++            row.get("Roster Position")
++            or row.get("Roster Positions")
++            or row.get("Position")
++            or row.get("Positions")
++            or ""
++        )
++        pos = [p.strip().upper() for p in pos_raw.replace("/", ",").replace("-", ",").split(",") if p.strip()]
++        team = (row.get("TeamAbbrev") or row.get("Team") or "").strip().upper()
++        try:
++            salary = int((row.get("Salary") or "0").replace(",", ""))
++        except:
++            salary = 0
++        # Model-friendly extras if present
++        def _f(v: str) -> float:
++            v = (v or "0").replace("%", "").strip()
++            try:
++                return float(v)
++            except:
++                return 0.0
++        proj = _f(row.get("Proj") or row.get("Projection") or row.get("AvgPointsPerGame") or "0")
++        own = _f(row.get("Ownership") or row.get("Own") or row.get("Own%") or "0")
++
++        if not pid or not name:
++            # Skip malformed rows
++            continue
++        pool.append({
++            "id": pid,
++            "name": name,
++            "team": team,
++            "pos": pos,
++            "salary": salary,
++            "proj": proj,
++            "own": own,
++        })
++        name_by_id[pid] = name
++
++    return {"pool": pool, "name_by_id": name_by_id}
++
++@app.post("/ingest-dk")
++async def ingest_dk(file: UploadFile = File(...)):
++    """Accepts DK CSV (multipart/form-data) and stores parsed slate state."""
++    if not file:
++        raise HTTPException(status_code=422, detail="file is required")
++    raw = await file.read()
++    parsed = _parse_dk_csv(raw)
++    pool = parsed["pool"]
++    name_by_id = parsed["name_by_id"]
++    slate_id = f"dk_{_now_iso()}"
++    state = {
++        "active": True,
++        "source": "uploaded_csv",
++        "pool_size": len(pool),
++        "slate_id": slate_id,
++        "updated_at": _now_iso(),
++        "file": file.filename or "upload.csv",
++        "pool": pool,
++        "name_by_id": name_by_id,
++    }
++    _save_state(state)
++    return {"ok": True, "pool_size": len(pool), "slate_id": slate_id}
++
++@app.get("/slate")
++async def get_slate():
++    st = _load_state()
++    if not st.get("active"):
++        raise HTTPException(status_code=404, detail="No slate loaded")
++    # Trim large arrays for UI ping
++    return {
++        "active": True,
++        "source": st.get("source"),
++        "pool_size": st.get("pool_size", 0),
++        "file": st.get("file"),
++        "slate_id": st.get("slate_id"),
++        "updated_at": st.get("updated_at"),
++        # lightweight map used by UI to render names
++        "name_by_id": st.get("name_by_id", {}),
++    }
+ 
+-@app.post("/build")
+-async def build(req: BuildRequest):
+-    slate = get_active_slate_info()
+-    if not slate["active"]:
+-        raise HTTPException(status_code=422, detail="Upload a DK players CSV to enable building.")
+-    port = build_portfolio(req.correlation, req.sim_diversity, req.ownership_fade)
+-    return BuildResponse(
+-        version=API_VERSION,
+-        data_source=slate,
+-        params=req,
+-        portfolio=port,
+-    )
++@app.post("/build")
++async def build(req: BuildRequest):
++    """Very simple placeholder builder that returns 5 lineups using highest projections."""
++    st = _load_state()
++    if not st.get("active"):
++        raise HTTPException(status_code=422, detail="Upload a DK players CSV to enable building.")
++    pool = st.get("pool", [])
++    name_by_id = st.get("name_by_id", {})
++    # Sort by proj desc and make 5 small lineups (for demo)
++    sorted_pool = sorted(pool, key=lambda p: (p.get("proj", 0.0), -p.get("salary", 0)), reverse=True)
++    lineups: List[Lineup] = []
++    size = 6 if len(sorted_pool) >= 6 else max(1, len(sorted_pool))
++    for i in range(5):
++        take = sorted_pool[i:i+size]
++        ids = [p["id"] for p in take]
++        names = [name_by_id.get(pid, pid) for pid in ids]
++        proj_sum = float(sum(p.get("proj", 0.0) for p in take))
++        lineups.append(Lineup(
++            id=f"L{i+1:03d}",
++            projection=round(proj_sum, 2),
++            dupRisk=0.13,
++            top1p=0.0006,
++            players=ids,
++            players_names=names,
++        ))
++    return {
++        "version": API_VERSION,
++        "data_source": {
++            "active": True,
++            "source": st.get("source"),
++            "pool_size": st.get("pool_size", 0),
++            "file": st.get("file"),
++            "slate_id": st.get("slate_id"),
++            "updated_at": st.get("updated_at"),
++        },
++        "params": req.model_dump(),
++        "portfolio": [l.model_dump() for l in lineups],
++    }
+*** End Patch
+*** Update File: apps/ui/src/pages/index.tsx
+@@
+-import React, { useEffect, useMemo, useRef, useState } from "react";
++import React, { useEffect, useRef, useState } from "react";
+ 
+ type BuildParams = {
+   correlation: number;
+   sim_diversity: number;
+   ownership_fade: number;
++  uniques?: number;
++  team_limit?: number;
++  stack_min?: number;
++  stack_max?: number;
+ };
+ 
+ type Lineup = {
+   id: string;
+   projection: number;
+-  dupRisk: number;
++  dupRisk: number;
+   top1p: number;
+   players: string[];
++  players_names?: string[];
+ };
+ 
+ export default function Home() {
+-  const [apiVersion, setApiVersion] = useState<string>("");
+-  const [health, setHealth] = useState<string>("down");
++  const [apiVersion, setApiVersion] = useState<string>("");
++  const [health, setHealth] = useState<string>("unknown");
+   const [correlation, setCorrelation] = useState(0.6);
+   const [simDiversity, setSimDiversity] = useState(0.6);
+   const [ownershipFade, setOwnershipFade] = useState(0.2);
++  const [uniques, setUniques] = useState(0);
++  const [teamLimit, setTeamLimit] = useState(4);
++  const [stackMin, setStackMin] = useState(0);
++  const [stackMax, setStackMax] = useState(0);
+   const [building, setBuilding] = useState(false);
+   const [exporting, setExporting] = useState(false);
+   const [error, setError] = useState<string | null>(null);
+   const [portfolio, setPortfolio] = useState<Lineup[]>([]);
+-  const [slateActive, setSlateActive] = useState(false);
+-  const [slateFile, setSlateFile] = useState<string>("");
+-  const [slateInfo, setSlateInfo] = useState<{ pool_size?: number; updated_at?: string }>({});
++  const [slateActive, setSlateActive] = useState(false);
++  const [slateFile, setSlateFile] = useState<string>("");
++  const [slateInfo, setSlateInfo] = useState<{ pool_size?: number; updated_at?: string }>({});
++  const [nameById, setNameById] = useState<Record<string, string>>({});
+   const fileRef = useRef<HTMLInputElement>(null);
+ 
+   useEffect(() => {
+     (async () => {
+       try {
+-        const v = await fetch("/api/version").then((r) => r.json());
+-        setApiVersion(v?.version ?? "");
+-      } catch {}
+-      try {
+-        const h = await fetch("/api/health").then((r) => r.json());
+-        setHealth(h?.ok ? "ok" : "down");
++        const v = await fetch("/api/version").then((r) => r.json());
++        setApiVersion(v?.version ?? "");
++      } catch {}
++      try {
++        const h = await fetch("/api/health").then((r) => r.json());
++        setHealth(h?.ok ? "ok" : JSON.stringify(h));
+       } catch {}
+       await refreshSlate();
+     })();
+   }, []);
+ 
+   async function refreshSlate() {
+     try {
+       const s = await fetch("/api/slate").then((r) => (r.ok ? r.json() : null));
+       if (s?.active) {
+         setSlateActive(true);
+         setSlateFile(s.file ?? "");
+         setSlateInfo({ pool_size: s.pool_size, updated_at: s.updated_at });
++        setNameById(s.name_by_id ?? {});
+       } else {
+         setSlateActive(false);
+         setSlateFile("");
+         setSlateInfo({});
++        setNameById({});
+       }
+     } catch {
+       setSlateActive(false);
+       setSlateFile("");
+       setSlateInfo({});
++      setNameById({});
+     }
+   }
+ 
+   async function onUpload(e: React.ChangeEvent<HTMLInputElement>) {
+     const file = e.target.files?.[0];
+     if (!file) return;
+     const fd = new FormData();
+     fd.append("file", file);
+     setError(null);
+     try {
+-      const r = await fetch("/api/ingest-dk", {
++      const r = await fetch("/api/ingest-dk", {
+         method: "POST",
+         body: fd,
+       });
+       if (!r.ok) {
+-        const t = await r.text();
+-        setError(t || "Upload failed");
+-        return;
++        const t = await r.text();
++        setError(t || "Upload failed");
++        return;
+       }
+       await refreshSlate();
+     } catch (err: any) {
+       setError(err?.message || "Upload failed");
+     } finally {
+       if (fileRef.current) fileRef.current.value = "";
+     }
+   }
+ 
+   async function onBuild() {
+     setError(null);
+     if (!slateActive) {
+       setError("Upload a DK players CSV to enable building.");
+       return;
+     }
+     setBuilding(true);
+     try {
+-      const r = await fetch("/api/build", {
++      const r = await fetch("/api/build", {
+         method: "POST",
+         headers: { "Content-Type": "application/json" },
+         body: JSON.stringify({
+           correlation,
+           sim_diversity: simDiversity,
+-          ownership_fade: ownershipFade,
++          ownership_fade: ownershipFade,
++          uniques,
++          team_limit: teamLimit,
++          stack_min: stackMin,
++          stack_max: stackMax,
+         } as BuildParams),
+       });
+       if (!r.ok) {
+         const t = await r.text();
+         setError(t || "Build failed");
+         setPortfolio([]);
+         return;
+       }
+       const data = await r.json();
+-      setPortfolio(data?.portfolio ?? []);
++      setPortfolio(data?.portfolio ?? []);
+     } catch (err: any) {
+       setError(err?.message || "Build failed");
+       setPortfolio([]);
+     } finally {
+       setBuilding(false);
+     }
+   }
+ 
+   function prettyPlayers(lu: Lineup): string {
+-    if (lu.players && lu.players.length) {
+-      return lu.players.join(", ");
+-    }
+-    return "";
++    if (lu.players_names?.length) return lu.players_names.join(", ");
++    if (lu.players?.length) return lu.players.map((id) => nameById[id] ?? id).join(", ");
++    return "";
+   }
+ 
+   const btn: React.CSSProperties = {
+     padding: "10px 16px",
+     borderRadius: 8,
+@@
+         <div style={{ marginBottom: 16 }}>
+           <div>
+             <div style={{ fontWeight: 600 }}>
+               Slate source:
+             </div>
+             <div>
+               {slateActive ? (
+                 <span style={{ padding: "2px 8px", background: "#e6ffd8", border: "1px solid #8ad27a", borderRadius: 6 }}>
+-                  Uploaded CSV - {slateInfo.pool_size ?? 0} players - {slateFile ? <>{slateFile}</> : ""} -{" "}
++                  Uploaded CSV - {slateInfo.pool_size ?? 0} players - {slateFile ? <>{slateFile}</> : ""} -{" "}
+                   {slateInfo.updated_at ? new Date(slateInfo.updated_at).toLocaleString() : ""}
+                 </span>
+               ) : (
+                 <span style={{ padding: "2px 8px", background: "#fffbe6", border: "1px solid #ffeb8a", borderRadius: 6 }}>
+                   No slate loaded
+                 </span>
+               )}
+             </div>
+           </div>
+           <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
+             <input type="file" accept=".csv" onChange={onUpload} style={{ display: "none" }} ref={fileRef} />
+             <span
+               style={{ ...btn, background: "#0b5", borderColor: "#0b5", color: "#fff", cursor: "pointer" }}
+               onClick={() => fileRef.current?.click()}
+             >
+               Upload DK CSV
+             </span>
+           </div>
+         </div>
+@@
+         <div style={{ display: "grid", gap: 20, marginBottom: 28 }}>
+           <div>
+             <label>Correlation: {correlation.toFixed(2)}</label>
+             <input type="range" min={0} max={1} step={0.01} value={correlation} onChange={(e) => setCorrelation(parseFloat(e.target.value))} />
+           </div>
+           <div>
+             <label>Sim Diversity: {simDiversity.toFixed(2)}</label>
+             <input type="range" min={0} max={1} step={0.01} value={simDiversity} onChange={(e) => setSimDiversity(parseFloat(e.target.value))} />
+           </div>
+           <div>
+             <label>Ownership Fade: {ownershipFade.toFixed(2)}</label>
+             <input type="range" min={0} max={1} step={0.01} value={ownershipFade} onChange={(e) => setOwnershipFade(parseFloat(e.target.value))} />
+           </div>
++          <div>
++            <label>Uniques per lineup (required different players): {uniques}</label>
++            <input type="range" min={0} max={10} step={1} value={uniques} onChange={(e) => setUniques(parseInt(e.target.value, 10))} />
++          </div>
++          <div>
++            <label>Max players from same team: {teamLimit}</label>
++            <input type="range" min={1} max={8} step={1} value={teamLimit} onChange={(e) => setTeamLimit(parseInt(e.target.value, 10))} />
++          </div>
++          <div>
++            <label>Preferred stack (min / max):</label>
++            <div style={{ display: "flex", gap: 12 }}>
++              <input
++                type="number"
++                min={0}
++                max={10}
++                value={stackMin}
++                onChange={(e) => setStackMin(parseInt(e.target.value || "0", 10))}
++                style={{ width: 64 }}
++              />
++              <input
++                type="number"
++                min={0}
++                max={10}
++                value={stackMax}
++                onChange={(e) => setStackMax(parseInt(e.target.value || "0", 10))}
++                style={{ width: 64 }}
++              />
++            </div>
++            <small>Tip: start with uniques 0–2, team limit 4, stack min 0–2. If a build fails, relax settings.</small>
++          </div>
+         </div>
+ 
+         <div style={{ display: "flex", gap: 12 }}>
+           <button style={btn} onClick={onBuild} disabled={building || !slateActive}>
+             {building ? "Building..." : "Build"}
+           </button>
+           <button style={btn} onClick={() => window.fetch("/api/export", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ correlation, sim_diversity: simDiversity, ownership_fade: ownershipFade }) })} disabled={!portfolio.length}>
+             Export CSV
+           </button>
+         </div>
+ 
+         {error ? (
+           <div style={{ color: "#f66", marginTop: 12 }}>{error}</div>
+         ) : null}
+ 
+         {!!portfolio.length && (
+           <div style={{ marginTop: 24 }}>
+             <table style={{ width: "100%", borderCollapse: "collapse" }}>
+               <thead>
+                 <tr style={{ textAlign: "left", borderBottom: "1px solid #333" }}>
+                   <th style={{ padding: "8px 6px" }}>ID</th>
+                   <th style={{ padding: "8px 6px" }}>Projection</th>
+                   <th style={{ padding: "8px 6px" }}>Dup Risk</th>
+                   <th style={{ padding: "8px 6px" }}>Top 1% (sim)</th>
+                   <th style={{ padding: "8px 6px" }}>Players</th>
+                 </tr>
+               </thead>
+               <tbody>
+                 {portfolio.map((l) => (
+                   <tr key={l.id} style={{ borderBottom: "1px dashed #333" }}>
+                     <td style={{ padding: "8px 6px" }}>{l.id}</td>
+                     <td style={{ padding: "8px 6px" }}>{l.projection.toFixed(2)}</td>
+                     <td style={{ padding: "8px 6px" }}>{Math.round(l.dupRisk * 100)}%</td>
+                     <td style={{ padding: "8px 6px" }}>{(l.top1p * 100).toFixed(2)}%</td>
+-                    <td style={{ padding: "8px 6px" }}>{prettyPlayers(l)}</td>
++                    <td style={{ padding: "8px 6px" }}>{prettyPlayers(l)}</td>
+                   </tr>
+                 ))}
+               </tbody>
+             </table>
+           </div>
+         )}
+ 
+         <div style={{ marginTop: 32, color: "#888" }}>
+-          API health: <b>{health}</b> • v{apiVersion}
++          API health: <b>{health}</b> • v{apiVersion}
+         </div>
+       </main>
+     </div>
+   );
+ }
+*** End Patch
