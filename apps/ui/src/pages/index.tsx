@@ -1,325 +1,271 @@
-import React from "react";
+import React, { useEffect, useMemo, useState } from "react";
 
-type SlateInfo = {
-  ok: boolean;
-  pool_size?: number;
-  slate_id?: string;
-  file?: string;
-  updated_at?: string;
+type Player = {
+  name: string;
+  pos: string;
+  team: string;
+  salary: number;
+  proj: number;
 };
 
 type Lineup = {
   id: string;
   projection: number;
-  dup_risk: number;
-  top1p: number;
-  players: string[]; // names already (from API)
+  dup_risk?: number;   // 0.0–1.0 (we format to % safely)
+  players: Player[];   // now objects, not strings
 };
 
-const API_URL = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
-
-const btn: React.CSSProperties = {
-  padding: "10px 16px",
-  borderRadius: 8,
-  border: "1px solid #ccc",
-  background: "#111",
-  color: "#eaeaea",
-  cursor: "pointer",
-};
+const API = process.env.NEXT_PUBLIC_API_BASE || "http://localhost:8000";
 
 export default function Home() {
-  const [apiVersion, setApiVersion] = React.useState<string>("");
-  const [health, setHealth] = React.useState<string>("unknown");
+  const [contest, setContest] = useState("nfl_classic");
+  const [correlation, setCorrelation] = useState(0.6);
+  const [sim, setSim] = useState(0.6);
+  const [fade, setFade] = useState(0.2);
+  const [uniques, setUniques] = useState(0);
+  const [teamMax, setTeamMax] = useState(4);
+  const [stackMin, setStackMin] = useState(0);
+  const [stackMax, setStackMax] = useState(0);
 
-  const [correlation, setCorrelation] = React.useState(0.6);
-  const [simDiversity, setSimDiversity] = React.useState(0.6);
-  const [ownershipFade, setOwnershipFade] = React.useState(0.2);
-  const [uniques, setUniques] = React.useState(0);
-  const [teamLimit, setTeamLimit] = React.useState(4);
-  const [stackMin, setStackMin] = React.useState(0);
-  const [stackMax, setStackMax] = React.useState(0);
+  const [health, setHealth] = useState<null | { ok: boolean; v: string }>(null);
+  const [slate, setSlate] = useState<{ ok: boolean; pool?: number; ts?: string } | null>(null);
+  const [building, setBuilding] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [portfolio, setPortfolio] = useState<Lineup[]>([]);
 
-  const [contest, setContest] = React.useState<"nfl_classic" | "nfl_showdown" | "nhl_classic" | "nba_classic">("nfl_classic");
+  // --- helpers
+  const fmtMoney = (v: number) => `$${(v || 0).toLocaleString()}`;
+  const fmtPct = (v?: number) => {
+    if (typeof v !== "number" || Number.isNaN(v)) return "0%";
+    // if server sends 0..1, show percent; if it already sent 0..100, handle both
+    const n = v <= 1 ? v * 100 : v;
+    return `${Math.round(n)}%`;
+  };
 
-  const [slate, setSlate] = React.useState<SlateInfo | null>(null);
-  const [uploading, setUploading] = React.useState(false);
-  const [building, setBuilding] = React.useState(false);
-  const [error, setError] = React.useState<string | null>(null);
+  useEffect(() => {
+    const load = async () => {
+      try {
+        const h = await fetch(`${API}/health`).then((r) => r.json());
+        const v = await fetch(`${API}/version`).then((r) => r.json());
+        setHealth({ ok: !!h.ok, v: v.version || "v?" });
 
-  const [portfolio, setPortfolio] = React.useState<Lineup[]>([]);
-
-  // health + version + slate on load/refresh
-  const refreshBasics = React.useCallback(async () => {
-    try {
-      const h = await fetch(`${API_URL}/health`).then(r => r.json()).catch(() => ({ ok: false }));
-      setHealth(h?.ok ? "ok" : "down");
-    } catch { setHealth("down"); }
-    try {
-      const v = await fetch(`${API_URL}/version`).then(r => r.json()).catch(() => ({}));
-      setApiVersion(v?.version || "");
-    } catch { setApiVersion(""); }
-    try {
-      const s = await fetch(`${API_URL}/slate`);
-      if (s.status === 200) {
-        const j = await s.json();
-        setSlate({ ok: true, ...j });
-      } else {
-        setSlate(null);
+        const s = await fetch(`${API}/slate`).then((r) => r.json());
+        if (s && s.ok) {
+          setSlate({
+            ok: true,
+            pool: s.pool_size,
+            ts: new Date().toLocaleTimeString(),
+          });
+        } else {
+          setSlate({ ok: false });
+        }
+      } catch {
+        setHealth({ ok: false, v: "v?" });
       }
-    } catch { setSlate(null); }
+    };
+    load();
   }, []);
 
-  React.useEffect(() => { refreshBasics(); }, [refreshBasics]);
+  const slateBadge = useMemo(() => {
+    if (!slate || !slate.ok) return "No slate loaded";
+    return `Uploaded CSV – ${slate.pool} players – ${slate.ts}`;
+  }, [slate]);
 
-  async function onUpload(e: React.ChangeEvent<HTMLInputElement>) {
+  const onUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    setError(null);
     const file = e.target.files?.[0];
     if (!file) return;
 
-    setUploading(true);
-    setError(null);
-
-    const fd = new FormData();
-    fd.append("file", file);
-
     try {
-      const r = await fetch(`${API_URL}/ingest-dk`, {
+      const fd = new FormData();
+      fd.append("file", file);
+      const res = await fetch(`${API}/ingest-dk`, {
         method: "POST",
         body: fd,
       });
-
-      if (!r.ok) {
-        const txt = await r.text();
-        try {
-          const j = JSON.parse(txt);
-          setError(`Proxy ingest failed: ${j.detail || j.message || txt}`);
-        } catch {
-          setError(`Proxy ingest failed: ${txt}`);
-        }
-        setUploading(false);
+      if (!res.ok) {
+        const t = await res.text();
+        setError(`Upload failed: ${t}`);
         return;
       }
-
-      const j = await r.json();
-      // Expect: { ok:true, pool_size, slate_id }
+      const data = await res.json();
       setSlate({
         ok: true,
-        pool_size: j.pool_size,
-        slate_id: j.slate_id,
-        file: (file as any)?.name || "upload.csv",
-        updated_at: new Date().toISOString(),
+        pool: data?.pool_size,
+        ts: new Date().toLocaleTimeString(),
       });
-      setError(null);
+      setPortfolio([]);
     } catch (err: any) {
-      setError(`Proxy ingest failed: ${err?.message || "fetch failed"}`);
+      setError(`Upload error: ${err?.message || err}`);
     } finally {
-      setUploading(false);
+      // reset the file input so the same file can be re-selected
+      e.target.value = "";
     }
-  }
+  };
 
-  async function onBuild() {
-    if (!slate?.ok) {
-      setError("Upload a DK players CSV to enable building.");
-      return;
-    }
-    setBuilding(true);
+  const onBuild = async () => {
     setError(null);
-
+    setBuilding(true);
+    setPortfolio([]);
     try {
-      const r = await fetch(`${API_URL}/build`, {
+      const res = await fetch(`${API}/build`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          // core knobs
           correlation,
-          sim_diversity: simDiversity,
-          ownership_fade: ownershipFade,
-          // constraints
+          sim_diversity: sim,
+          ownership_fade: fade,
           uniques,
-          team_limit: teamLimit,
+          team_limit: teamMax,
           stack_min: stackMin,
           stack_max: stackMax,
-          // contest template (lets API choose the correct roster rules)
+          count: 5,
           contest,
         }),
       });
-
-      if (!r.ok) {
-        const txt = await r.text();
-        try {
-          const j = JSON.parse(txt);
-          setError(j.detail || j.message || txt);
-        } catch {
-          setError(txt);
-        }
-        setPortfolio([]);
+      if (!res.ok) {
+        const t = await res.text();
+        setError(`Build failed: ${t}`);
         return;
       }
-
-      const j = await r.json();
-      // Expect something like: { version, data_source: {...}, params: {...}, portfolio: Lineup[] }
-      setPortfolio(j?.portfolio || []);
+      const out = await res.json();
+      setPortfolio(out?.lineups || []);
     } catch (err: any) {
-      setError(err?.message || "Build failed");
-      setPortfolio([]);
+      setError(`Build error: ${err?.message || err}`);
     } finally {
       setBuilding(false);
     }
-  }
-
-  function teamLogoSrc(teamAbbrev: string, sportFolder: string) {
-    // Put your images in apps/ui/public/logos/<sport>/<team>.png
-    // e.g. /logos/nfl/denver-broncos-logo.png or /logos/nhl/col.png
-    // If your file names are “full names”, map here; for now pass-through.
-    return `/logos/${sportFolder}/${teamAbbrev}.png`;
-  }
-
-  const sportFolder = React.useMemo(() => {
-    if (contest.startsWith("nfl")) return "nfl";
-    if (contest.startsWith("nhl")) return "nhl";
-    if (contest.startsWith("nba")) return "nba";
-    return "misc";
-  }, [contest]);
+  };
 
   return (
-    <main style={{ maxWidth: 900, margin: "40px auto", padding: 16, fontFamily: "ui-sans-serif, system-ui" }}>
-      <h1 style={{ fontSize: 28, fontWeight: 700, marginBottom: 8 }}>BigTime DFS — Starter</h1>
-      <p style={{ color: "#666", marginBottom: 8 }}>
-        API health: <b>{health}</b> • v{apiVersion || "?"}
+    <main style={{ padding: 24, color: "#ddd", fontFamily: "system-ui, sans-serif" }}>
+      <h1>BigTime DFS — Starter</h1>
+
+      <p style={{ color: health?.ok ? "#6f6" : "#f66" }}>
+        API health: {health?.ok ? "ok" : "down"} • v{health?.v || "?"}
       </p>
 
-      <div style={{ marginBottom: 16, padding: 10, border: "1px dashed #bbb", borderRadius: 8, display: "flex", alignItems: "center", gap: 8 }}>
-        <div style={{ fontWeight: 600 }}>Slate source: </div>
-        <div>
-          {slate?.ok ? (
-            <span style={{ padding: "2px 8px", background: "#0a3", border: "1px solid #0b7e4b", borderRadius: 6 }}>
-              {`Uploaded CSV - ${slate.pool_size ?? "?"} players - ${slate.file ?? "upload.csv"} - ${new Date().toLocaleTimeString()}`}
-            </span>
-          ) : (
-            <span style={{ padding: "2px 8px", background: "#222", border: "1px solid #555", borderRadius: 6 }}>
-              No slate loaded
-            </span>
-          )}
-        </div>
-        <div style={{ marginLeft: "auto" }}>
+      <section style={{ border: "1px solid #2a2a2a", borderRadius: 6, padding: 16, marginBottom: 16 }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 12, marginBottom: 8 }}>
+          <span style={{ padding: "6px 10px", borderRadius: 4, background: slate?.ok ? "#1c3b1c" : "#3a2a2a", color: slate?.ok ? "#7fdb7f" : "#faa" }}>
+            <b>Slate source:</b> {slateBadge}
+          </span>
           <label style={{ display: "inline-block" }}>
-            <input type="file" accept=".csv" onChange={onUpload} style={{ display: "none" }} />
-            <span style={{ ...btn, background: "#0b5", borderColor: "#0b5" }}>
-              {uploading ? "Uploading…" : "Upload DK CSV"}
-            </span>
+            <input type="file" accept=".csv" style={{ display: "none" }} onChange={onUpload} />
+            <span style={{ background: "#167d39", padding: "8px 12px", borderRadius: 6, cursor: "pointer" }}>Upload DK CSV</span>
           </label>
         </div>
-      </div>
 
-      <div style={{ marginBottom: 10 }}>
-        <label style={{ marginRight: 8, fontWeight: 600 }}>Contest:</label>
-        <select
-          value={contest}
-          onChange={(e) => setContest(e.target.value as any)}
-          style={{ padding: "6px 8px", borderRadius: 6, background: "#111", color: "#eaeaea", border: "1px solid #444" }}
-        >
-          <option value="nfl_classic">NFL — Classic</option>
-          <option value="nfl_showdown">NFL — Showdown</option>
-          <option value="nhl_classic">NHL — Classic</option>
-          <option value="nba_classic">NBA — Classic</option>
-        </select>
-      </div>
-
-      <div style={{ marginBottom: 8 }}>
-        <label>Correlation: {correlation.toFixed(2)}</label>
-        <input type="range" min={0} max={1} step={0.01}
-          value={correlation}
-          onChange={(e) => setCorrelation(parseFloat(e.target.value || "0"))}
-          style={{ width: 800, marginLeft: 12 }} />
-      </div>
-
-      <div style={{ marginBottom: 8 }}>
-        <label>Sim Diversity: {simDiversity.toFixed(2)}</label>
-        <input type="range" min={0} max={1} step={0.01}
-          value={simDiversity}
-          onChange={(e) => setSimDiversity(parseFloat(e.target.value || "0"))}
-          style={{ width: 800, marginLeft: 12 }} />
-      </div>
-
-      <div style={{ marginBottom: 8 }}>
-        <label>Ownership Fade: {ownershipFade.toFixed(2)}</label>
-        <input type="range" min={0} max={1} step={0.01}
-          value={ownershipFade}
-          onChange={(e) => setOwnershipFade(parseFloat(e.target.value || "0"))}
-          style={{ width: 800, marginLeft: 12 }} />
-      </div>
-
-      <div style={{ marginBottom: 8 }}>
-        <label>Uniques per lineup (required different players): {uniques}</label>
-        <input type="range" min={0} max={5} step={1}
-          value={uniques}
-          onChange={(e) => setUniques(parseInt(e.target.value || "0", 10))}
-          style={{ width: 800, marginLeft: 12 }} />
-      </div>
-
-      <div style={{ marginBottom: 8 }}>
-        <label>Max players from same team: {teamLimit}</label>
-        <input type="range" min={2} max={8} step={1}
-          value={teamLimit}
-          onChange={(e) => setTeamLimit(parseInt(e.target.value || "4", 10))}
-          style={{ width: 800, marginLeft: 12 }} />
-      </div>
-
-      <div style={{ marginBottom: 8 }}>
-        <label>Preferred stack (min / max): </label>
-        <input
-          style={{ width: 60, marginLeft: 8, marginRight: 8, padding: "4px 6px", borderRadius: 6, background: "#111", color: "#eaeaea", border: "1px solid #444" }}
-          value={stackMin}
-          onChange={(e) => setStackMin(parseInt(e.target.value || "0", 10))}
-        />
-        <input
-          style={{ width: 60, padding: "4px 6px", borderRadius: 6, background: "#111", color: "#eaeaea", border: "1px solid #444" }}
-          value={stackMax}
-          onChange={(e) => setStackMax(parseInt(e.target.value || "0", 10))}
-        />
-        <div style={{ color: "#888", fontSize: 12, marginTop: 6 }}>
-          Tip: start with uniques 0–2, team limit 4, stack min 0–2. If a build fails, relax settings.
+        <div style={{ marginBottom: 8 }}>
+          <label>Contest:&nbsp;</label>
+          <select value={contest} onChange={(e) => setContest(e.target.value)}>
+            <option value="nfl_classic">NFL — Classic</option>
+          </select>
         </div>
-      </div>
 
-      <div style={{ display: "flex", gap: 10, marginBottom: 10 }}>
-        <button style={btn} onClick={onBuild} disabled={building}>
-          {building ? "Building…" : "Build"}
-        </button>
-        <a href="/api/export" onClick={(e) => e.preventDefault()} /* wire later if needed */ style={btn}>Export CSV</a>
-      </div>
+        {/* Sliders */}
+        <Slider label="Correlation" value={correlation} onChange={setCorrelation} />
+        <Slider label="Sim Diversity" value={sim} onChange={setSim} />
+        <Slider label="Ownership Fade" value={fade} onChange={setFade} />
+        <Slider label="Uniques per lineup (required different players)" value={uniques} onChange={setUniques} min={0} max={9} step={1} />
+        <Slider label="Max players from same team" value={teamMax} onChange={setTeamMax} min={1} max={9} step={1} />
 
-      {error && (
-        <div style={{ color: "#e44", marginBottom: 12, whiteSpace: "pre-wrap" }}>{error}</div>
-      )}
+        <div style={{ marginTop: 8, marginBottom: 12 }}>
+          <label>Preferred stack (min / max):&nbsp;</label>
+          <input type="number" style={{ width: 60 }} value={stackMin} onChange={(e) => setStackMin(parseInt(e.target.value || "0"))} />&nbsp;
+          <input type="number" style={{ width: 60 }} value={stackMax} onChange={(e) => setStackMax(parseInt(e.target.value || "0"))} />
+          <div style={{ fontSize: 12, color: "#aaa" }}>Tip: start with uniques 0–2, team limit 4, stack min 0–2. If a build fails, relax settings.</div>
+        </div>
 
-      {portfolio.length > 0 && (
-        <table style={{ width: "100%", borderCollapse: "collapse", marginTop: 12 }}>
-          <thead>
-            <tr>
-              <th style={{ borderBottom: "1px solid #333" }}>ID</th>
-              <th style={{ borderBottom: "1px solid #333" }}>Projection</th>
-              <th style={{ borderBottom: "1px solid #333" }}>Dup Risk</th>
-              <th style={{ borderBottom: "1px solid #333" }}>Top 1% (sim)</th>
-              <th style={{ borderBottom: "1px solid #333" }}>Players</th>
+        <div style={{ display: "flex", gap: 8 }}>
+          <button disabled={building} onClick={onBuild} style={btnStyle}>
+            {building ? "Building…" : "Build"}
+          </button>
+          <a href="/api/export" onClick={(e) => e.preventDefault()} style={{ ...btnStyle, background: "#333" }}>
+            Export CSV
+          </a>
+        </div>
+
+        {error && <p style={{ color: "#f66", marginTop: 12 }}>{error}</p>}
+      </section>
+
+      <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 14 }}>
+        <thead>
+          <tr>
+            <Th>ID</Th>
+            <Th align="right">Projection</Th>
+            <Th align="right">Dup Risk</Th>
+            <Th>Players</Th>
+          </tr>
+        </thead>
+        <tbody>
+          {portfolio.map((l) => (
+            <tr key={l.id} style={{ borderTop: "1px dashed #444" }}>
+              <Td>{l.id}</Td>
+              <Td align="right">{l.projection?.toFixed(2)}</Td>
+              <Td align="right">{fmtPct(l.dup_risk)}</Td>
+              <Td>
+                {l.players?.map((p, i) => {
+                  const bit = `${p.pos} ${p.name} (${p.team || "-"}) ${fmtMoney(p.salary)} • proj ${Number(p.proj || 0).toFixed(1)}`;
+                  return (
+                    <span key={i}>
+                      {bit}
+                      {i < l.players.length - 1 ? ", " : ""}
+                    </span>
+                  );
+                })}
+              </Td>
             </tr>
-          </thead>
-          <tbody>
-            {portfolio.map((l, i) => (
-              <tr key={i}>
-                <td style={{ borderBottom: "1px dashed #333" }}>{l.id}</td>
-                <td style={{ borderBottom: "1px dashed #333", textAlign: "right" }}>{l.projection.toFixed(2)}</td>
-                <td style={{ borderBottom: "1px dashed #333", textAlign: "right" }}>{Math.round(l.dup_risk * 100)}%</td>
-                <td style={{ borderBottom: "1px dashed #333", textAlign: "right" }}>{(l.top1p * 100).toFixed(2)}%</td>
-                <td style={{ borderBottom: "1px dashed #333" }}>
-                  {l.players.join(", ")}
-                </td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      )}
-
-      <p style={{ color: "#666", marginTop: 18 }}>API health: <b>{health}</b> • v{apiVersion || "?"}</p>
+          ))}
+        </tbody>
+      </table>
     </main>
   );
+}
+
+function Slider({
+  label,
+  value,
+  onChange,
+  min = 0,
+  max = 1,
+  step = 0.01,
+}: {
+  label: string;
+  value: number;
+  onChange: (v: number) => void;
+  min?: number;
+  max?: number;
+  step?: number;
+}) {
+  return (
+    <div style={{ marginBottom: 8 }}>
+      <div style={{ fontSize: 13, color: "#bbb" }}>{label}: {typeof value === "number" ? value.toFixed(step >= 1 ? 0 : 2) : value}</div>
+      <input
+        type="range"
+        min={min}
+        max={max}
+        step={step}
+        value={value}
+        onChange={(e) => onChange(Number(e.target.value))}
+        style={{ width: 500 }}
+      />
+    </div>
+  );
+}
+
+const btnStyle: React.CSSProperties = {
+  background: "#2a2a2a",
+  color: "#eee",
+  border: "1px solid #444",
+  borderRadius: 6,
+  padding: "8px 12px",
+  cursor: "pointer",
+};
+
+function Th({ children, align = "left" }: { children: React.ReactNode; align?: "left" | "right" | "center" }) {
+  return <th style={{ textAlign: align, padding: "6px 8px", color: "#aaa", fontWeight: 600 }}>{children}</th>;
+}
+function Td({ children, align = "left" }: { children: React.ReactNode; align?: "left" | "right" | "center" }) {
+  return <td style={{ textAlign: align, padding: "8px" }}>{children}</td>;
 }
