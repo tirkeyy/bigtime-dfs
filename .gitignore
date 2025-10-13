@@ -57,3 +57,21 @@ Thumbs.db
 *.csv
 !sample_dk_players.csv
 
+# All env variants anywhere
+.env.*
+*.env
+*.env.*
+
+# Supabase (if present)
+supabase/.env
+
+# Keys/certs just in case
+*.pem
+*.key
+*.p8
+*.p12
+
+# Local DB variants
+*.sqlite3
+*.db
+
